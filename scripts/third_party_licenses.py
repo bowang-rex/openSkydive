@@ -188,7 +188,10 @@ def python_package(dist_info: Path) -> Package:
 
 
 def python_packages(site: Path) -> list[Package]:
-    return [python_package(dist_info) for dist_info in site.glob("*.dist-info")]
+    packages = [python_package(dist_info) for dist_info in site.glob("*.dist-info")]
+    if not packages:
+        raise FileNotFoundError(f"{site}: no Python distributions (*.dist-info) to list")
+    return packages
 
 
 def overridden(packages: list[Package], overrides: dict[str, str]) -> tuple[Package, ...]:

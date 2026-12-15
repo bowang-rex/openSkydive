@@ -317,6 +317,21 @@ class PythonTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Copyright: Mail Author <m@example.com>", self.tree.out.read_text())
 
+    def test_fails_when_the_runtime_folder_holds_no_distributions(self) -> None:
+        self.tree.site.mkdir(parents=True, exist_ok=True)
+
+        result = self.run_python()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{self.tree.site}: no Python distributions", result.stderr)
+        self.assertFalse(self.tree.out.exists())
+
+    def test_fails_when_the_runtime_folder_is_missing(self) -> None:
+        result = self.run_python()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{self.tree.site}: no Python distributions", result.stderr)
+
     def test_fails_on_a_distribution_with_no_licence_identifier(self) -> None:
         self.tree.dist("mystery", "Summary: no licence here", {"LICENSE": "some text\n"})
 
