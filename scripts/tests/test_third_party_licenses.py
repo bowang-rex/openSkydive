@@ -131,6 +131,17 @@ class RustTest(unittest.TestCase):
             self.assertNotIn(skipped, text)
         self.assertIn("1 Rust, 0 npm", result.stdout)
 
+    def test_a_second_run_rewrites_the_same_file(self) -> None:
+        linked = crate(self.tree.vendor, "linked", 'license = "MIT"', "")
+        manifest = self.tree.app(f'[dependencies]\nlinked = {{ path = "{linked}" }}\n')
+        self.tree.run_rust(manifest)
+        first = self.tree.out.read_text()
+
+        result = self.tree.run_rust(manifest)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tree.out.read_text(), first)
+
     def test_a_declared_licence_file_outside_the_usual_names_is_embedded(self) -> None:
         custom = crate(self.tree.vendor, "custom", 'license-file = "legal/terms.txt"', "")
         write(custom / "legal" / "terms.txt", "custom terms\n")
