@@ -100,8 +100,7 @@ def spdx_identifiers(expression: str) -> list[str]:
 
 def cargo_metadata(manifest: Path, target: str) -> CargoMetadata:
     command = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
-    output = subprocess.run([*command, "--manifest-path", str(manifest)], stdout=subprocess.PIPE, text=True, check=True)
-    metadata: CargoMetadata = json.loads(output.stdout)
+    metadata: CargoMetadata = json.loads(subprocess.check_output([*command, "--manifest-path", str(manifest)]))
     return metadata
 
 

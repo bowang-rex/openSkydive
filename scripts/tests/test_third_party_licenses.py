@@ -44,7 +44,7 @@ class Tree:
         self.texts = root / "texts"
         self.node = root / "node"
         self.site = root / "site"
-        self.out = root / "THIRD_PARTY_LICENSES.txt"
+        self.out = root / "out" / "build" / "THIRD_PARTY_LICENSES.txt"
         self.overrides = root / "overrides.json"
         write(self.texts / "MIT.txt", "Standard MIT text.\n")
         self.override({})
@@ -129,6 +129,31 @@ class RustTest(unittest.TestCase):
         self.assertIn("linked notice", text)
         for skipped in ("builder", "tester", "winonly", "app 1.0.0"):
             self.assertNotIn(skipped, text)
+        self.assertIn("1 Rust, 0 npm", result.stdout)
+
+    def test_a_declared_licence_file_outside_the_usual_names_is_embedded(self) -> None:
+        custom = crate(self.tree.vendor, "custom", 'license-file = "legal/terms.txt"', "")
+        write(custom / "legal" / "terms.txt", "custom terms\n")
+        manifest = self.tree.app(f'[dependencies]\ncustom = {{ path = "{custom}" }}\n')
+
+        result = self.tree.run_rust(manifest)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("custom 1.0.0 (see legal/terms.txt)", text)
+        self.assertIn("custom terms", text)
+
+    def test_a_licence_exception_needs_no_standard_text_of_its_own(self) -> None:
+        write(self.tree.texts / "Apache-2.0.txt", "Standard Apache text.\n")
+        llvm = crate(self.tree.vendor, "llvm", 'license = "Apache-2.0 WITH LLVM-exception OR MIT"', "")
+        manifest = self.tree.app(f'[dependencies]\nllvm = {{ path = "{llvm}" }}\n')
+
+        result = self.tree.run_rust(manifest)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("Standard Apache text.", text)
+        self.assertIn("Standard MIT text.", text)
 
     def test_a_crate_without_licence_files_gets_its_authors_and_the_standard_text_once(self) -> None:
         bare = crate(self.tree.vendor, "bare", 'license = "MIT"', "")
@@ -147,7 +172,7 @@ class RustTest(unittest.TestCase):
         first = crate(self.tree.vendor, "first", 'license = "BSD-3-Clause"', "")
         second = crate(self.tree.vendor, "second", 'license = "Zlib OR MIT"', "")
         manifest = self.tree.app(f'[dependencies]\nfirst = {{ path = "{first}" }}\nsecond = {{ path = "{second}" }}\n')
-        self.tree.out.write_text("stale file from an earlier build\n")
+        write(self.tree.out, "stale file from an earlier build\n")
 
         result = self.tree.run_rust(manifest)
 
@@ -259,6 +284,28 @@ class PythonTest(unittest.TestCase):
         self.assertIn("Copyright: Bare Author", text)
         self.assertIn("Standard MIT text.", text)
 
+    def test_skips_unknown_and_multi_line_licence_fields_for_the_classifier(self) -> None:
+        mit = "Classifier: License :: OSI Approved :: MIT License"
+        isc = "Classifier: License :: OSI Approved :: ISC"
+        self.tree.dist("unknown", f"License: UNKNOWN\n{mit}", {"LICENSE": "u\n"})
+        self.tree.dist("long", f"License: MIT License\n        Copyright (c) Long\n{isc}", {})
+        write(self.tree.texts / "ISC.txt", "Standard ISC text.\n")
+
+        result = self.run_python()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("unknown 3.0.0 (MIT License)", text)
+        self.assertIn("long 3.0.0 (ISC)", text)
+
+    def test_falls_back_to_the_author_email_for_the_copyright_line(self) -> None:
+        self.tree.dist("mailed", "License-Expression: MIT\nAuthor-email: Mail Author <m@example.com>", {})
+
+        result = self.run_python()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Copyright: Mail Author <m@example.com>", self.tree.out.read_text())
+
     def test_fails_on_a_distribution_with_no_licence_identifier(self) -> None:
         self.tree.dist("mystery", "Summary: no licence here", {"LICENSE": "some text\n"})
 
@@ -286,6 +333,19 @@ class PythonTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("mystery 3.0.0 (MIT)", self.tree.out.read_text())
+
+
+class UsageTest(unittest.TestCase):
+    def test_every_input_option_is_required(self) -> None:
+        options = ["--out", "a", "--standard-texts", "b", "--overrides", "c", "--cargo-manifest", "d"]
+        options += ["--rust-target", "e", "--node-root", "f", "--no-python"]
+        pairs = [options[i : i + 2] for i in range(0, len(options) - 1, 2)] + [["--no-python"]]
+        for dropped in pairs:
+            kept = [o for pair in pairs if pair is not dropped for o in pair]
+            command = [sys.executable, "-I", str(SCRIPT), *kept]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2, dropped)
+            self.assertIn("required", result.stderr)
 
 
 if __name__ == "__main__":
