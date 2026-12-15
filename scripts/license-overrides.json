@@ -1,0 +1,10 @@
+{
+  "cargo": {},
+  "npm": {},
+  "python": {
+    "openjiuwen 0.1.21": "Apache-2.0",
+    "openjiuwen-computeruse 0.0.1": "Apache-2.0",
+    "tiktoken 0.14.0": "MIT",
+    "tokenizers 0.23.3": "Apache-2.0"
+  }
+}

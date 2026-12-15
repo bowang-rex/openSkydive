@@ -1,0 +1,292 @@
+"""Runs scripts/third_party_licenses.py on tiny fake crate, npm and dist-info trees."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "third_party_licenses.py"
+HOST = "aarch64-apple-darwin"
+
+
+def write(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(content).lstrip())
+    return path
+
+
+def crate(root: Path, name: str, license_line: str, dependencies: str) -> Path:
+    write(
+        root / name / "Cargo.toml",
+        f"""
+        [package]
+        name = "{name}"
+        version = "1.0.0"
+        edition = "2021"
+        authors = ["{name} authors"]
+        {license_line}
+        {dependencies}
+        """,
+    )
+    write(root / name / "src" / "lib.rs", "")
+    return root / name
+
+
+class Tree:
+    """A fake build tree: an app crate with path dependencies, node_modules and a site-packages folder."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.vendor = root / "vendor"
+        self.texts = root / "texts"
+        self.node = root / "node"
+        self.site = root / "site"
+        self.out = root / "THIRD_PARTY_LICENSES.txt"
+        self.overrides = root / "overrides.json"
+        write(self.texts / "MIT.txt", "Standard MIT text.\n")
+        self.override({})
+
+    def override(self, python: dict[str, str]) -> None:
+        write(self.overrides, json.dumps({"cargo": {}, "npm": {}, "python": python}))
+
+    def app(self, dependencies: str) -> Path:
+        crate(self.root, "app", 'license = "Apache-2.0"', dependencies)
+        write(self.root / "app" / "src" / "main.rs", "fn main() {}\n")
+        manifest = self.root / "app" / "Cargo.toml"
+        subprocess.run(["cargo", "generate-lockfile", "--offline", "--manifest-path", str(manifest)], check=True)
+        return manifest
+
+    def lock(self, packages: dict[str, dict[str, object]]) -> None:
+        write(self.node / "package-lock.json", json.dumps({"packages": {"": {"name": "app"}, **packages}}))
+
+    def node_package(self, name: str, fields: dict[str, object], files: dict[str, str]) -> None:
+        folder = self.node / "node_modules" / name
+        write(folder / "package.json", json.dumps({"name": name, "version": "2.0.0", **fields}))
+        for file, content in files.items():
+            write(folder / file, content)
+
+    def dist(self, name: str, headers: str, files: dict[str, str]) -> None:
+        folder = self.site / f"{name}-3.0.0.dist-info"
+        write(folder / "METADATA", f"Metadata-Version: 2.4\nName: {name}\nVersion: 3.0.0\n{headers}\n")
+        for file, content in files.items():
+            write(folder / file, content)
+
+    def run(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable, "-I", str(SCRIPT), "--out", str(self.out), "--standard-texts", str(self.texts),
+                "--overrides", str(self.overrides), *extra,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def run_rust(self, manifest: Path) -> subprocess.CompletedProcess[str]:
+        self.lock({})
+        return self.run(
+            "--cargo-manifest", str(manifest), "--rust-target", HOST, "--node-root", str(self.node), "--no-python"
+        )
+
+
+class RustTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tree = Tree(Path(self.tmp.name))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_embeds_the_text_of_each_linked_crate_and_skips_build_dev_and_other_target_crates(self) -> None:
+        vendor = self.tree.vendor
+        linked = crate(vendor, "linked", 'license = "MIT OR Apache-2.0"', "")
+        write(linked / "LICENSE-MIT", "Copyright (c) linked authors\n")
+        write(linked / "NOTICE", "linked notice\n")
+        for name in ("builder", "tester", "winonly"):
+            write(crate(vendor, name, 'license = "MIT"', "") / "LICENSE", f"{name} licence\n")
+        manifest = self.tree.app(
+            f"""
+            [dependencies]
+            linked = {{ path = "{linked}" }}
+            [build-dependencies]
+            builder = {{ path = "{vendor / 'builder'}" }}
+            [dev-dependencies]
+            tester = {{ path = "{vendor / 'tester'}" }}
+            [target.'cfg(windows)'.dependencies]
+            winonly = {{ path = "{vendor / 'winonly'}" }}
+            """
+        )
+
+        result = self.tree.run_rust(manifest)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("linked 1.0.0 (MIT OR Apache-2.0)", text)
+        self.assertIn("Copyright (c) linked authors", text)
+        self.assertIn("linked notice", text)
+        for skipped in ("builder", "tester", "winonly", "app 1.0.0"):
+            self.assertNotIn(skipped, text)
+
+    def test_a_crate_without_licence_files_gets_its_authors_and_the_standard_text_once(self) -> None:
+        bare = crate(self.tree.vendor, "bare", 'license = "MIT"', "")
+        other = crate(self.tree.vendor, "other", 'license = "MIT"', "")
+        manifest = self.tree.app(f'[dependencies]\nbare = {{ path = "{bare}" }}\nother = {{ path = "{other}" }}\n')
+
+        result = self.tree.run_rust(manifest)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("Copyright: bare authors", text)
+        self.assertIn("Copyright: other authors", text)
+        self.assertEqual(text.count("Standard MIT text."), 1)
+
+    def test_fails_naming_each_crate_whose_licence_has_no_text(self) -> None:
+        first = crate(self.tree.vendor, "first", 'license = "BSD-3-Clause"', "")
+        second = crate(self.tree.vendor, "second", 'license = "Zlib OR MIT"', "")
+        manifest = self.tree.app(f'[dependencies]\nfirst = {{ path = "{first}" }}\nsecond = {{ path = "{second}" }}\n')
+        self.tree.out.write_text("stale file from an earlier build\n")
+
+        result = self.tree.run_rust(manifest)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("first 1.0.0: no licence file and no standard text for BSD-3-Clause", result.stderr)
+        self.assertIn("second 1.0.0: no licence file and no standard text for Zlib", result.stderr)
+        self.assertFalse(self.tree.out.exists())
+
+    def test_fails_on_a_crate_with_no_licence_identifier_or_file(self) -> None:
+        unlabelled = crate(self.tree.vendor, "unlabelled", "", "")
+        manifest = self.tree.app(f'[dependencies]\nunlabelled = {{ path = "{unlabelled}" }}\n')
+
+        result = self.tree.run_rust(manifest)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unlabelled 1.0.0: no licence identifier", result.stderr)
+
+
+class NodeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tree = Tree(Path(self.tmp.name))
+        self.manifest = self.tree.app("")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_node(self) -> subprocess.CompletedProcess[str]:
+        return self.tree.run(
+            "--cargo-manifest", str(self.manifest), "--rust-target", HOST, "--node-root", str(self.tree.node),
+            "--no-python",
+        )
+
+    def test_embeds_production_packages_and_skips_dev_packages(self) -> None:
+        self.tree.lock({"node_modules/@scope/lib": {"version": "2.0.0"}, "node_modules/devtool": {"dev": True}})
+        self.tree.node_package("@scope/lib", {"license": "MIT"}, {"LICENSE": "Copyright (c) scope lib\n"})
+        self.tree.node_package("devtool", {"license": "MIT"}, {"LICENSE": "devtool licence\n"})
+
+        result = self.run_node()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("@scope/lib 2.0.0 (MIT)", text)
+        self.assertIn("Copyright (c) scope lib", text)
+        self.assertNotIn("devtool", text)
+
+    def test_an_spdx_document_is_not_licence_text(self) -> None:
+        self.tree.lock({"node_modules/plugin": {"version": "2.0.0"}, "node_modules/named": {"version": "2.0.0"}})
+        self.tree.node_package("plugin", {"license": "MIT", "author": "Plugin Author"}, {"LICENSE.spdx": "SPDX-2.1\n"})
+        self.tree.node_package("named", {"license": "MIT", "author": {"name": "Named Author"}}, {})
+
+        result = self.run_node()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertNotIn("SPDX-2.1", text)
+        self.assertIn("Copyright: Plugin Author", text)
+        self.assertIn("Copyright: Named Author", text)
+        self.assertIn("Standard MIT text.", text)
+
+    def test_fails_on_a_package_without_a_licence_string(self) -> None:
+        self.tree.lock({"node_modules/legacy": {"version": "2.0.0"}})
+        self.tree.node_package("legacy", {"licenses": [{"type": "MIT"}]}, {"LICENSE": "legacy\n"})
+
+        result = self.run_node()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("legacy 2.0.0: no licence identifier", result.stderr)
+
+
+class PythonTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tree = Tree(Path(self.tmp.name))
+        self.manifest = self.tree.app("")
+        self.tree.lock({})
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_python(self) -> subprocess.CompletedProcess[str]:
+        return self.tree.run(
+            "--cargo-manifest", str(self.manifest), "--rust-target", HOST, "--node-root", str(self.tree.node),
+            "--python-site", str(self.tree.site), "--python-site-label", "runtime/site-packages",
+        )
+
+    def test_points_to_shipped_dist_info_licence_files_without_copying_them(self) -> None:
+        self.tree.dist("shipped", "License-Expression: Apache-2.0", {"licenses/NOTICE": "shipped notice\n"})
+        self.tree.dist("classic", "Classifier: License :: OSI Approved :: MIT License", {"LICENSE.txt": "classic\n"})
+
+        result = self.run_python()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("shipped 3.0.0 (Apache-2.0)", text)
+        self.assertIn("runtime/site-packages/shipped-3.0.0.dist-info/licenses/NOTICE", text)
+        self.assertNotIn("shipped notice", text)
+        self.assertIn("classic 3.0.0 (MIT License)", text)
+        self.assertIn("runtime/site-packages/classic-3.0.0.dist-info/LICENSE.txt", text)
+
+    def test_embeds_the_standard_text_when_a_distribution_ships_none(self) -> None:
+        self.tree.dist("bare", "License: MIT\nAuthor: Bare Author", {})
+
+        result = self.run_python()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.tree.out.read_text()
+        self.assertIn("bare 3.0.0 (MIT)", text)
+        self.assertIn("Copyright: Bare Author", text)
+        self.assertIn("Standard MIT text.", text)
+
+    def test_fails_on_a_distribution_with_no_licence_identifier(self) -> None:
+        self.tree.dist("mystery", "Summary: no licence here", {"LICENSE": "some text\n"})
+
+        result = self.run_python()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mystery 3.0.0: no licence identifier", result.stderr)
+
+    def test_an_override_for_the_exact_version_supplies_the_missing_identifier(self) -> None:
+        self.tree.dist("mystery", "Summary: no licence here", {"LICENSE": "some text\n"})
+        self.tree.dist("drifted", "Summary: no licence here", {"LICENSE": "other text\n"})
+        self.tree.override({"mystery 3.0.0": "MIT", "drifted 2.9.0": "MIT"})
+
+        result = self.run_python()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("mystery", result.stderr)
+        self.assertIn("drifted 3.0.0: no licence identifier", result.stderr)
+
+    def test_an_overridden_licence_is_shown_in_the_entry(self) -> None:
+        self.tree.dist("mystery", "Summary: no licence here", {"LICENSE": "some text\n"})
+        self.tree.override({"mystery 3.0.0": "MIT"})
+
+        result = self.run_python()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mystery 3.0.0 (MIT)", self.tree.out.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

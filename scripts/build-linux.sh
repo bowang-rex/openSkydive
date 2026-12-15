@@ -42,7 +42,12 @@ depends="\"python3 (>= $major.$minor)\", \"python3 (<< $major.$((minor + 1)))\""
 for package in python3-gi gir1.2-atspi-2.0 at-spi2-core libx11-6 libxkbcommon0; do
   depends="$depends, \"$package\""
 done
+python3 scripts/third_party_licenses.py --out build/THIRD_PARTY_LICENSES.txt --standard-texts scripts/license-texts \
+  --overrides scripts/license-overrides.json --cargo-manifest src-tauri/Cargo.toml --node-root . \
+  --rust-target "$(rustc -vV | sed -n 's/^host: //p')" \
+  --python-site build/runtime/lib/python3.12/site-packages --python-site-label bridge/runtime/lib/python3.12/site-packages
 npx tauri build --bundles deb,appimage --config src-tauri/tauri.runtime.conf.json \
+  --config src-tauri/tauri.licenses.conf.json \
   --config "{\"bundle\": {\"linux\": {\"deb\": {\"depends\": [$depends]}}}}"
 
 out="src-tauri/target/release/bundle"

@@ -34,6 +34,13 @@ done
 
 [ -d node_modules ] || npm ci
 
+# Writes build/THIRD_PARTY_LICENSES.txt, which tauri.licenses.conf.json bundles. Takes the Rust targets and Python options.
+licenses() {
+  python3 "$ROOT/scripts/third_party_licenses.py" --out "$ROOT/build/THIRD_PARTY_LICENSES.txt" \
+    --standard-texts "$ROOT/scripts/license-texts" --overrides "$ROOT/scripts/license-overrides.json" \
+    --cargo-manifest "$ROOT/src-tauri/Cargo.toml" --node-root "$ROOT" "$@"
+}
+
 out="src-tauri/target/release/bundle"
 app="$out/macos/openSkydive.app"
 if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
@@ -46,12 +53,17 @@ if [ "$universal" = 1 ]; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
   out="src-tauri/target/universal-apple-darwin/release/bundle"
   app="$out/macos/openSkydive.app"
-  npx tauri build --bundles app,dmg --target universal-apple-darwin
+  licenses --rust-target aarch64-apple-darwin --rust-target x86_64-apple-darwin --no-python
+  npx tauri build --bundles app,dmg --target universal-apple-darwin --config src-tauri/tauri.licenses.conf.json
   dmg="$(ls -t "$out"/dmg/*.dmg | head -n 1)"
 else
   "$ROOT/scripts/bundle-runtime.sh"
+  licenses --rust-target "$(rustc -vV | sed -n 's/^host: //p')" \
+    --python-site "$ROOT/build/runtime/lib/python3.12/site-packages" \
+    --python-site-label bridge/runtime/lib/python3.12/site-packages
   # Notarizing happens after the runtime is added, so Tauri only builds and signs here.
-  env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID npx tauri build --bundles app
+  env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID npx tauri build --bundles app \
+    --config src-tauri/tauri.licenses.conf.json
   ditto "$ROOT/build/runtime" "$app/Contents/Resources/bridge/runtime"
   PYTHONPATH="$app/Contents/Resources/bridge" "$app/Contents/Resources/bridge/runtime/bin/python3" -B -s \
     "$ROOT/scripts/check_runtime.py"

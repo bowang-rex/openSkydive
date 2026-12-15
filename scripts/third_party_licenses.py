@@ -1,0 +1,293 @@
+"""Writes the licence texts and notices of the third-party code an openSkydive installer redistributes."""
+
+# Usage: third_party_licenses.py --out FILE --standard-texts DIR --overrides FILE --cargo-manifest src-tauri/Cargo.toml
+#          --rust-target TRIPLE [--rust-target TRIPLE] --node-root DIR
+#          (--python-site DIR --python-site-label PATH_IN_APP | --no-python)
+# Exits non-zero, writing nothing, when a package has no licence identifier or no text for it.
+# --overrides maps "name version" to an identifier per ecosystem (cargo, npm, python), for packages whose
+# metadata states none; keying by version makes each upgrade need a fresh review.
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, replace
+from importlib.metadata import PathDistribution
+from pathlib import Path
+from typing import TypedDict
+
+LICENSE_NAME = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
+NOT_LICENSE_TEXT = frozenset({".spdx"})
+SPDX_TOKEN = re.compile(r"[A-Za-z0-9.+-]+")
+SPDX_OPERATORS = frozenset({"AND", "OR"})
+RULE = "-" * 78
+
+
+class Crate(TypedDict):
+    id: str
+    name: str
+    version: str
+    license: str | None
+    license_file: str | None
+    authors: list[str]
+    manifest_path: str
+
+
+class DepKind(TypedDict):
+    kind: str | None
+
+
+class Dep(TypedDict):
+    pkg: str
+    dep_kinds: list[DepKind]
+
+
+class Node(TypedDict):
+    id: str
+    deps: list[Dep]
+
+
+class Resolve(TypedDict):
+    nodes: list[Node]
+
+
+class CargoMetadata(TypedDict):
+    packages: list[Crate]
+    workspace_members: list[str]
+    resolve: Resolve
+
+
+class Overrides(TypedDict):
+    cargo: dict[str, str]
+    npm: dict[str, str]
+    python: dict[str, str]
+
+
+class LicenseError(Exception):
+    """A package's licence cannot be stated in full."""
+
+
+@dataclass(frozen=True)
+class Package:
+    name: str
+    version: str
+    license: str
+    authors: tuple[str, ...]
+    files: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class Section:
+    title: str
+    packages: tuple[Package, ...]
+    # Set when the licence files already ship inside the app: the file lists them at this path.
+    shipped_at: tuple[Path, str] | None
+
+
+def licence_files(folder: Path) -> tuple[Path, ...]:
+    names = (f for f in folder.iterdir() if f.is_file() and LICENSE_NAME.match(f.name))
+    return tuple(sorted(f for f in names if f.suffix not in NOT_LICENSE_TEXT))
+
+
+def spdx_identifiers(expression: str) -> list[str]:
+    tokens = SPDX_TOKEN.findall(expression)
+    exceptions = {tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "WITH"}
+    return [t for t in tokens if t not in SPDX_OPERATORS and t != "WITH" and t not in exceptions]
+
+
+def cargo_metadata(manifest: Path, target: str) -> CargoMetadata:
+    command = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
+    output = subprocess.run([*command, "--manifest-path", str(manifest)], stdout=subprocess.PIPE, text=True, check=True)
+    metadata: CargoMetadata = json.loads(output.stdout)
+    return metadata
+
+
+def linked_crate_ids(metadata: CargoMetadata) -> set[str]:
+    """Workspace dependencies reachable through normal edges, so build and dev dependencies are left out."""
+    members = set(metadata["workspace_members"])
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    seen: set[str] = set()
+    pending = list(members)
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for dep in nodes[current]["deps"]:
+            if any(kind["kind"] is None for kind in dep["dep_kinds"]):
+                pending.append(dep["pkg"])
+    return seen - members
+
+
+def crate_package(crate: Crate) -> Package:
+    folder = Path(crate["manifest_path"]).parent
+    declared_file = crate["license_file"]
+    files = licence_files(folder)
+    if declared_file and (folder / declared_file) not in files:
+        files = (*files, folder / declared_file)
+    license = crate["license"] or (f"see {declared_file}" if declared_file else "")
+    return Package(crate["name"], crate["version"], license, tuple(crate["authors"]), files)
+
+
+def rust_packages(manifest: Path, targets: list[str]) -> list[Package]:
+    crates: dict[str, Package] = {}
+    for target in targets:
+        metadata = cargo_metadata(manifest, target)
+        by_id = {crate["id"]: crate for crate in metadata["packages"]}
+        for crate_id in linked_crate_ids(metadata):
+            crates[crate_id] = crate_package(by_id[crate_id])
+    return list(crates.values())
+
+
+def node_packages(root: Path) -> list[Package]:
+    lock = json.loads((root / "package-lock.json").read_text())
+    packages = []
+    for path, entry in lock["packages"].items():
+        if not path or entry.get("dev"):
+            continue
+        folder = root / path
+        manifest = json.loads((folder / "package.json").read_text())
+        license = manifest.get("license")
+        author = manifest.get("author")
+        authors = (author,) if isinstance(author, str) else (author["name"],) if isinstance(author, dict) else ()
+        packages.append(
+            Package(
+                manifest["name"],
+                manifest["version"],
+                license if isinstance(license, str) else "",
+                authors,
+                licence_files(folder),
+            )
+        )
+    return packages
+
+
+def python_license(metadata: dict[str, list[str]]) -> str:
+    if metadata["License-Expression"]:
+        return metadata["License-Expression"][0]
+    values = [value.strip() for value in metadata["License"]]
+    short = [value for value in values if "\n" not in value and value not in ("", "UNKNOWN")]
+    if short:
+        return short[0]
+    classifiers = [c.split(" :: ")[-1] for c in metadata["Classifier"] if c.startswith("License :: ")]
+    return " OR ".join(classifiers)
+
+
+def python_package(dist_info: Path) -> Package:
+    message = PathDistribution(dist_info).metadata
+    fields = ("License-Expression", "License", "Classifier", "Author", "Author-email", "Maintainer")
+    metadata = {field: message.get_all(field) or [] for field in fields}
+    nested = dist_info / "licenses"
+    files = licence_files(dist_info)
+    if nested.is_dir():
+        files += tuple(sorted(f for f in nested.rglob("*") if f.is_file()))
+    authors = metadata["Author"] or metadata["Author-email"] or metadata["Maintainer"]
+    return Package(message["Name"], message["Version"], python_license(metadata), tuple(authors), files)
+
+
+def python_packages(site: Path) -> list[Package]:
+    return [python_package(dist_info) for dist_info in site.glob("*.dist-info")]
+
+
+def overridden(packages: list[Package], overrides: dict[str, str]) -> tuple[Package, ...]:
+    return tuple(replace(p, license=overrides.get(f"{p.name} {p.version}", p.license)) for p in packages)
+
+
+def problem(package: Package, standard_texts: Path) -> str:
+    label = f"{package.name} {package.version}"
+    if not package.license:
+        return f"{label}: no licence identifier"
+    if package.files:
+        return ""
+    missing = [i for i in spdx_identifiers(package.license) if not (standard_texts / f"{i}.txt").is_file()]
+    return f"{label}: no licence file and no standard text for {', '.join(missing)}" if missing else ""
+
+
+def package_entry(package: Package, shipped_at: tuple[Path, str] | None) -> list[str]:
+    lines = [RULE, f"{package.name} {package.version} ({package.license})", ""]
+    if not package.files:
+        lines += [f"Copyright: {', '.join(package.authors) or 'its authors'}"]
+        lines += [f"Licence text: {package.license}, under Standard licence texts at the end of this file.", ""]
+    elif shipped_at:
+        site, label = shipped_at
+        lines += [f"Licence file: {label}/{file.relative_to(site).as_posix()}" for file in package.files] + [""]
+    else:
+        for file in package.files:
+            lines += [f"{file.name}:", "", file.read_text(encoding="utf-8").strip(), ""]
+    return lines
+
+
+def render(sections: list[Section], standard_texts: Path) -> str:
+    problems = [p for section in sections for package in section.packages if (p := problem(package, standard_texts))]
+    if problems:
+        raise LicenseError("\n".join(problems))
+    lines = [
+        "Third-party software in openSkydive",
+        "",
+        "openSkydive includes the software listed below. Each entry names the package, its version and its",
+        "licence, followed by the licence texts and notices it ships with.",
+        "",
+    ]
+    standard: set[str] = set()
+    for section in sections:
+        packages = sorted(section.packages, key=lambda p: (p.name.lower(), p.version))
+        lines += ["=" * 78, f"{section.title} ({len(packages)})", "=" * 78, ""]
+        if section.shipped_at:
+            lines += ["Their licence files ship with them. Paths are relative to the folder of this file.", ""]
+        for package in packages:
+            lines += package_entry(package, section.shipped_at)
+            if not package.files:
+                standard.update(spdx_identifiers(package.license))
+    if standard:
+        lines += ["=" * 78, "Standard licence texts", "=" * 78, ""]
+        for identifier in sorted(standard):
+            lines += [RULE, identifier, "", (standard_texts / f"{identifier}.txt").read_text().strip(), ""]
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--standard-texts", type=Path, required=True)
+    parser.add_argument("--overrides", type=Path, required=True)
+    parser.add_argument("--cargo-manifest", type=Path, required=True)
+    parser.add_argument("--rust-target", action="append", required=True)
+    parser.add_argument("--node-root", type=Path, required=True)
+    python = parser.add_mutually_exclusive_group(required=True)
+    python.add_argument("--python-site", type=Path)
+    python.add_argument("--no-python", action="store_true")
+    parser.add_argument("--python-site-label")
+    args = parser.parse_args(argv)
+    if args.python_site and not args.python_site_label:
+        parser.error("--python-site needs --python-site-label, the folder's path inside the installed app")
+    return args
+
+
+def main(argv: list[str]) -> None:
+    args = parse_args(argv)
+    args.out.unlink(missing_ok=True)
+    overrides: Overrides = json.loads(args.overrides.read_text())
+    crates = overridden(rust_packages(args.cargo_manifest, args.rust_target), overrides["cargo"])
+    npm = overridden(node_packages(args.node_root), overrides["npm"])
+    sections = [
+        Section("Rust crates linked into the app", crates, None),
+        Section("npm packages bundled into the app's interface", npm, None),
+    ]
+    if args.python_site:
+        python = overridden(python_packages(args.python_site), overrides["python"])
+        shipped_at = (args.python_site, args.python_site_label)
+        sections.append(Section("Python packages in the agent runtime", python, shipped_at))
+    try:
+        text = render(sections, args.standard_texts)
+    except LicenseError as error:
+        sys.exit(f"Cannot write {args.out}: these packages need a licence decision:\n{error}")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(text)
+    print(f"Wrote {args.out}: " + ", ".join(f"{len(s.packages)} {s.title.split()[0]}" for s in sections))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
